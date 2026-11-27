@@ -8,7 +8,7 @@ substitutions:
   friendly_name: Airquality
   # Single source for the firmware version: the project block (reported to Home Assistant and checked against
   # the release tag) and the info page footer both use it.
-  version: "0.1.2"
+  version: "0.1.3"
   # QR204 thermal printer bridge (separate project): raw ESC/POS over TCP. The host is set in the web UI
   # ("Printer Host", text entity printer_host).
   printer_port: "9100"
@@ -432,7 +432,8 @@ globals:
     restore_value: yes
     initial_value: 'NAN'
   # Air filter control (script filter_control): fan speed 0-6 last picked from PM2.5 and from TVOC (-1 = off or no
-  # reading), kept for the hysteresis; the speed last sent and when (millis), for sending on change or every 2 min.
+  # reading), kept for the hysteresis; the speed last sent and when (millis), for sending on change or every 2 min
+  # (every 10 min after a failed request).
   - id: filter_speed_pm
     type: int
     restore_value: no
@@ -3125,6 +3126,31 @@ interval:
       - lambda: |-
           if (!sdlog::is_mounted()) sdlog::request_mount();
 
+  # Safety net against heap leaks: restart cleanly when the internal heap stays low for 5 min, before WiFi, the
+  # display and the SD card start failing for lack of internal RAM.
+  - interval: 30s
+    then:
+      - lambda: |-
+          static uint32_t low_since = 0;
+          const size_t free_bytes = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+          const size_t block_bytes = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+          if (free_bytes >= 20 * 1024 && block_bytes >= 8 * 1024) {
+            low_since = 0;
+            return;
+          }
+          const uint32_t now = millis();
+          if (low_since == 0) {
+            low_since = now == 0 ? 1 : now;
+            ESP_LOGW("heap_guard", "Internal heap low: %u B free, largest block %u B", (unsigned) free_bytes,
+                     (unsigned) block_bytes);
+            return;
+          }
+          if (now - low_since < 5UL * 60UL * 1000UL)
+            return;
+          ESP_LOGE("heap_guard", "Internal heap low for 5 min (%u B free, largest block %u B), restarting",
+                   (unsigned) free_bytes, (unsigned) block_bytes);
+          App.safe_reboot();
+
   - interval: 10s
     then:
       - if:
@@ -3218,8 +3244,8 @@ script:
   # Air filter (a separate ESPHome node, set directly over its REST API by air_filter.h, no Home Assistant):
   # fan speed 0-6 from PM2.5 (PMS) and TVOC (ENS160), the higher of the two; see the "Filter Speed ..." numbers.
   # Runs every 30 s; while "Filter Auto" is on it sends when the speed changes and every 2 min, so the filter
-  # gets its speed back after a restart. Nothing is sent while both values are off or have no reading (the
-  # ENS160 warms up after a reboot).
+  # gets its speed back after a restart. After a failed request (filter switched off) it only retries every
+  # 10 min. Nothing is sent while both values are off or have no reading (the ENS160 warms up after a reboot).
   - id: filter_control
     mode: single
     then:
@@ -3233,7 +3259,13 @@ script:
           if (id(filter_target_speed).state != speed) id(filter_target_speed).publish_state(speed);
           if (!id(filter_auto).state) return;
           uint32_t now = millis();
-          if (speed == id(filter_sent_speed) && now - id(filter_last_send) < 120000) return;
+          uint32_t since = now - id(filter_last_send);
+          // Back off while the filter doesn't answer; turning Filter Auto on (sent speed -1) still sends at once.
+          if (airfilter::state == airfilter::FAILED && id(filter_sent_speed) >= 0) {
+            if (since < 600000) return;
+          } else if (speed == id(filter_sent_speed) && since < 120000) {
+            return;
+          }
           const char *reason = id(filter_speed_tvoc) > id(filter_speed_pm) ? "TVOC" : "PM2.5";
           if (!airfilter::start(id(filter_host).state, "${filter_fan_path}", speed, reason, "${filter_user}",
                                 "${filter_password}")) {
