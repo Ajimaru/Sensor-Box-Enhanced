@@ -339,8 +339,8 @@ text_sensor:
       if (hi < 54.0f) return {"Danger"};
       return {"Extreme danger"};
 
-  # Mould risk classes: 70 % starts critical surface humidity for mould, 80 % keeps the
-  # surface wet for hours.
+  # Mould risk classes: 60 % is 80 % surface humidity, where mould can start, 80 % is
+  # 90 % surface humidity, where the film stays wet for hours.
   - platform: template
     name: "Mold Risk Rating"
     id: mold_risk_rating
@@ -2338,9 +2338,9 @@ sensor:
       }
       return (hi - 32.0f) * 5.0f / 9.0f;
 
-  # Mould risk as dew point over air temperature in percent: how much of the room
-  # temperature a surface may lose before water condenses on it. Around 70 the film lasts
-  # long enough for mould growth, above 80 it stays wet.
+  # Mould risk from the surface humidity: a normal exterior wall surface is about 2 K colder
+  # than the room air, so the surface humidity is computed for t - 2 K. Mould starts around
+  # 80 % surface humidity; 50..100 % surface humidity map onto 0..100 % risk.
   - platform: template
     name: "Mold Risk"
     id: mold_risk
@@ -2376,7 +2376,15 @@ sensor:
       float b = 237.7f;
       float alpha = ((a * t) / (b + t)) + log(rh / 100.0f);
       float dew = (b * alpha) / (a - alpha);
-      return (dew / t) * 100.0f;
+      // Mould grows at about 80 % surface humidity; a normal wall surface is roughly 2 K
+      // colder than the air, so 50..100 % surface humidity become 0..100 % risk.
+      if (t <= 0.0f) return 0.0f;  // no mould growth below freezing
+      const float surface_offset = 2.0f;
+      float ts = t - surface_offset;
+      float rh_surface = 100.0f * expf((a * dew) / (b + dew) - (a * ts) / (b + ts));
+      float risk = (rh_surface - 50.0f) * 2.0f;
+      if (risk < 0.0f) return 0.0f;
+      return risk > 100.0f ? 100.0f : risk;
 
   # Select best sensor
   - platform: template
