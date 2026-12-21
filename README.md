@@ -10,7 +10,7 @@ connects to Home Assistant through the ESPHome API.
 [![Release workflow](https://img.shields.io/github/actions/workflow/status/Ajimaru/Sensor-Box-Enhanced/release.yml?style=flat-square&logo=githubactions&logoColor=white&label=release)](https://github.com/Ajimaru/Sensor-Box-Enhanced/actions/workflows/release.yml)
 [![License: CC BY 4.0](https://img.shields.io/badge/license-CC%20BY%204.0-lightgrey?style=flat-square&logo=creativecommons&logoColor=white)](LICENSE)
 
-[![ESPHome](https://img.shields.io/badge/ESPHome-2026.10-black?style=flat-square&logo=esphome&logoColor=white)](https://esphome.io/)
+[![ESPHome](https://img.shields.io/badge/ESPHome-2026.12-black?style=flat-square&logo=esphome&logoColor=white)](https://esphome.io/)
 [![Platform](https://img.shields.io/badge/platform-ESP32--S2-red?style=flat-square&logo=espressif&logoColor=white)](https://www.espressif.com/en/products/socs/esp32-s2)
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-ESPHome%20API-41bdf5?style=flat-square&logo=homeassistant&logoColor=white)](https://www.home-assistant.io/)
 
@@ -43,11 +43,13 @@ The config is `esphome/airquality.yaml`.
 - Eight display pages: values, an info page with alarm limits, page list and controls, 1 h and 24 h graphs
   (air quality, climate, system) and a QR code for the web UI. Short press = next page, hold 5 s = print,
   30 s without a press = back to the values page. The top row of the values page rotates every 10 s through
-  temperature/humidity, dewpoint/absolute humidity, QNH with the 3 h pressure tendency, light/UV index and the
-  AQI values.
+  temperature/humidity, dewpoint/absolute humidity, QNH with the 3 h pressure tendency, light/UV index, the
+  AQI values and heat index/mould risk; its footer rotates every 8 s through date/time, device name and IP,
+  heat index and mould risk with their ratings.
 - Values page: particles are always drawn (`--` when the PMS delivers nothing), the gas block shows
   formaldehyde, ENS160 TVOC and whichever VOC sensor is fitted (SGP30 or SGP41 — the board has room for one),
   and every other block appears once its sensor has a reading.
+- Heat index and mould risk (surface humidity on a wall 2 K colder than the room).
 - Graphs auto-scale where the absolute level matters less (TVOC, particles, light) and keep fixed axes for
   CO2, temperature, humidity, pressure, dewpoint, heap, PSRAM and loop time.
 - Buzzer alarm for CO2 and particulate matter (PM2.5, PM10); a limit must hold for 5 minutes before it
@@ -68,6 +70,8 @@ The config is `esphome/airquality.yaml`.
   has no calibration button at all — it learns a baseline for 12 hours, and "SGP30 Baseline Timer" counts down
   to that; every reboot, flash or power cut restarts the count.
 - SD card logging in the display module's card slot (GPIO35–38): one CSV row per minute, one file per day.
+- Diagnostics: device info, reset reason, WiFi IP/SSID/MAC, uptime, heap, PSRAM and loop time; the firmware
+  version comes from the single `version` substitution (info page footer, reported to Home Assistant).
 - Optional: screen print on a thermal printer, fan control for an air filter — both described below.
 
 ## 📡 Sensors
@@ -84,9 +88,8 @@ The config is `esphome/airquality.yaml`.
 | PMSx003 | PM1, PM2.5, PM10 | UART |
 | SR602 | Motion | GPIO |
 
-The config also has an SGP41 block (VOC and NOx index) although no SGP41 is fitted — the SGP30 does that job.
-It stays for a later upgrade, so every boot logs `Get serial number failed` and
-`sgp4x.sensor is marked FAILED`. Comment it out if you don't plan to fit the chip.
+The config keeps a commented-out SGP41 block (VOC and NOx index) for a later upgrade; no SGP41 is fitted — the
+SGP30 does that job.
 
 The PMSx003 runs in two-minute cycles: the config asks for a reading every 2 min, and above 30 s ESPHome puts
 the sensor to sleep in between and wakes it 30 s early, because the fan needs that long to stabilise. The
@@ -162,7 +165,7 @@ yourself with ESPHome from the files in `esphome/`.
 4. Flash the box, see below. Settings (alarm limits, backlight, printer, filter) are in the web UI at the
    device's address; the login is the one from `secrets.yaml`.
 
-Tested with ESPHome 2026.10.
+Tested with ESPHome 2026.12.
 
 ### 🔌 Flashing
 

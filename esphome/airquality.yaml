@@ -8,7 +8,7 @@ substitutions:
   friendly_name: Airquality
   # Single source for the firmware version: the project block (reported to Home Assistant and checked against
   # the release tag) and the info page footer both use it.
-  version: "0.1.1"
+  version: "0.1.3"
   # QR204 thermal printer bridge (separate project): raw ESC/POS over TCP. The host is set in the web UI
   # ("Printer Host", text entity printer_host).
   printer_port: "9100"
@@ -69,7 +69,7 @@ psram:
 
 # Logging
 logger:
-  level: DEBUG
+  level: INFO
 
 # Home Assistant API and failsafe mechanisms
 api:
@@ -81,6 +81,7 @@ api:
 # Over-The-Air updates
 ota:
   - platform: esphome
+    encryption:
 
 # provisioning Wi-Fi via serial
 improv_serial:
@@ -103,23 +104,24 @@ web_server:
     type: digest
     username: !secret web_server_username
     password: !secret web_server_password
-  # Own section at the top for the SD card entities (otherwise split into "Configuration"/"Diagnostic").
+  # Own sections between "Sensor and Control" (0) and "Configuration" (1); "Diagnostic" (2) and the
+  # OTA card stay below. Without a weight they would default to 50 and land after Diagnostics.
   sorting_groups:
     - id: web_group_sd_card
       name: "SD Card"
-      sorting_weight: -10
+      sorting_weight: 0.5
     - id: web_group_printer
       name: "Printer"
-      sorting_weight: -9
+      sorting_weight: 0.6
     - id: web_group_backlight
       name: "Display Backlight"
-      sorting_weight: -8
+      sorting_weight: 0.7
     - id: web_group_filter
       name: "Air Filter"
-      sorting_weight: -7
+      sorting_weight: 0.8
     - id: web_group_calibration
       name: "Calibration"
-      sorting_weight: -6
+      sorting_weight: 0.9
 
 # Debug
 debug:
@@ -186,8 +188,22 @@ text_sensor:
   - platform: debug
     device:
       name: "Device Info"
+      icon: "mdi:information-outline"
     reset_reason:
       name: "Reset Reason"
+      icon: "mdi:restart-alert"
+
+  # 5. WiFi
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+      icon: "mdi:ip-network"
+    ssid:
+      name: "Connected SSID"
+      icon: "mdi:wifi"
+    mac_address:
+      name: "MAC Address"
+      icon: "mdi:identifier"
 
   - platform: template
     name: "BME680 IAQ Classification"
@@ -308,6 +324,36 @@ text_sensor:
       }
       return std::string(buf);
 
+  # NWS heat index classes in Celsius (27/33/42/54 are the 80/90/105/130 F steps).
+  - platform: template
+    name: "Heat Index Rating"
+    id: heat_index_rating
+    icon: "mdi:thermometer-alert"
+    update_interval: 60s
+    lambda: |-
+      float hi = id(heat_index).state;
+      if (isnan(hi)) return {"Unknown"};
+      if (hi < 27.0f) return {"No risk"};
+      if (hi < 33.0f) return {"Caution"};
+      if (hi < 42.0f) return {"Extreme caution"};
+      if (hi < 54.0f) return {"Danger"};
+      return {"Extreme danger"};
+
+  # Mould risk classes: 60 % is 80 % surface humidity, where mould can start, 80 % is
+  # 90 % surface humidity, where the film stays wet for hours.
+  - platform: template
+    name: "Mold Risk Rating"
+    id: mold_risk_rating
+    icon: "mdi:molecule"
+    update_interval: 60s
+    lambda: |-
+      float risk = id(mold_risk).state;
+      if (isnan(risk)) return {"Unknown"};
+      if (risk < 60.0f) return {"Low"};
+      if (risk < 70.0f) return {"Elevated"};
+      if (risk < 80.0f) return {"High"};
+      return {"Very high"};
+
 # QR Code generator
 qr_code:
   - id: webserver_qr
@@ -386,7 +432,8 @@ globals:
     restore_value: yes
     initial_value: 'NAN'
   # Air filter control (script filter_control): fan speed 0-6 last picked from PM2.5 and from TVOC (-1 = off or no
-  # reading), kept for the hysteresis; the speed last sent and when (millis), for sending on change or every 2 min.
+  # reading), kept for the hysteresis; the speed last sent and when (millis), for sending on change or every 2 min
+  # (every 10 min after a failed request).
   - id: filter_speed_pm
     type: int
     restore_value: no
@@ -1438,8 +1485,8 @@ display:
       auto pm1 = id(pm1_pms).state;
       auto pm25 = id(pm25_pms).state;
       auto pm10 = id(pm10_pms).state;
-      auto aqi_voc = id(aqi_voc_sgp41).state;
-      auto aqi_nox = id(aqi_nox_sgp41).state;
+      auto aqi_voc = NAN;
+      auto aqi_nox = NAN;
       auto ens160_aqi = id(aqi_ens160).state;
       float pressure = id(pres_bme680).state;
       float dew_point = id(dew_point_bme680).state;
@@ -1487,7 +1534,7 @@ display:
       uint32_t global_current_time_ms = (uint32_t) (esp_timer_get_time() / 1000);
       if (current_main_display_mode == 0) {
         if (global_current_time_ms - id(last_top_toggle_time) >= 10000) {
-          id(top_display_mode_toggle) = (id(top_display_mode_toggle) + 1) % 5;
+          id(top_display_mode_toggle) = (id(top_display_mode_toggle) + 1) % 6;
           id(last_top_toggle_time) = global_current_time_ms;
         }
       } else {
@@ -1626,6 +1673,34 @@ display:
               it.printf(right_col_x, 34 + temp_hum_display_offset_y, fv30, iaq_c, display::TextAlign::BOTTOM_RIGHT, "%.0f", iaq);
           } else {
               it.print(right_col_x, 34 + temp_hum_display_offset_y, fv30, id(grey), display::TextAlign::BOTTOM_RIGHT, "--");
+          }
+        } else if (current_top_display_mode == 5) {
+          // Heat index and mould risk both describe how close the room is to uncomfortable
+          // or harmful conditions, so they share one view.
+          float hi = id(heat_index).state;
+          esphome::Color hi_c = id(white);
+          if (hi >= 54) { hi_c = id(purple); }
+          else if (hi >= 42) { hi_c = id(red); }
+          else if (hi >= 33) { hi_c = id(orange); }
+          else if (hi >= 27) { hi_c = id(yellow); }
+          it.print(left_col_x, 18 + temp_hum_display_offset_y, fl14, id(grey), TextAlign::BOTTOM_LEFT, "Heat idx");
+          it.print(left_col_x, 30 + temp_hum_display_offset_y, fl14, id(grey), TextAlign::BOTTOM_LEFT, "°C");
+          if (!isnan(hi)) {
+            it.printf(left_col_x, 34 + temp_hum_display_offset_y, fv30, hi_c, display::TextAlign::BOTTOM_RIGHT, "%.1f", hi);
+          } else {
+            it.print(left_col_x, 34 + temp_hum_display_offset_y, fv30, id(grey), display::TextAlign::BOTTOM_RIGHT, "--");
+          }
+          float risk = id(mold_risk).state;
+          esphome::Color risk_c = id(white);
+          if (risk >= 80) { risk_c = id(red); }
+          else if (risk >= 70) { risk_c = id(orange); }
+          else if (risk >= 60) { risk_c = id(yellow); }
+          it.print(right_col_x, 18 + temp_hum_display_offset_y, fl14, id(grey), TextAlign::BOTTOM_LEFT, "Mold");
+          it.print(right_col_x, 30 + temp_hum_display_offset_y, fl14, id(grey), TextAlign::BOTTOM_LEFT, "%");
+          if (!isnan(risk)) {
+            it.printf(right_col_x, 34 + temp_hum_display_offset_y, fv30, risk_c, display::TextAlign::BOTTOM_RIGHT, "%.0f", risk);
+          } else {
+            it.print(right_col_x, 34 + temp_hum_display_offset_y, fv30, id(grey), display::TextAlign::BOTTOM_RIGHT, "--");
           }
         }
         auto cy_main = top_section_height + padding_after_top;
@@ -1929,8 +2004,8 @@ display:
       int total_pages = 8;
       if (current_main_display_mode == 0) {
         uint32_t current_time_ms = (uint32_t) (esp_timer_get_time() / 1000);
-        if (current_time_ms - id(last_bottom_toggle_time) >= 10000) {
-          id(display_mode_toggle) = 1 - id(display_mode_toggle);
+        if (current_time_ms - id(last_bottom_toggle_time) >= 8000) {
+          id(display_mode_toggle) = (id(display_mode_toggle) + 1) % 4;
           id(last_bottom_toggle_time) = current_time_ms;
         }
         int current_display_mode_bottom = id(display_mode_toggle);
@@ -1940,12 +2015,43 @@ display:
             it.strftime(10, text_baseline_y, fl14, id(white), TextAlign::BOTTOM_LEFT, "%d.%m.%Y", now);
             it.strftime(w - 10, text_baseline_y, fl14, id(white), TextAlign::BOTTOM_RIGHT, "%H:%M", now);
           }
-        } else {
+        } else if (current_display_mode_bottom == 1) {
           auto current_ip = wifi::global_wifi_component->wifi_sta_ip_addresses()[0];
           char ip_str[40];
           current_ip.str_to(ip_str);
           it.print(10, text_baseline_y, fl14, id(grey), TextAlign::BOTTOM_LEFT, App.get_name().c_str());
           it.print(w - 10, text_baseline_y, fl14, id(white), TextAlign::BOTTOM_RIGHT, ip_str);
+        } else if (current_display_mode_bottom == 2) {
+          // Heat index with its NWS class, colored like the top row.
+          float hi = id(heat_index).state;
+          esphome::Color hi_c = id(white);
+          if (hi >= 54) { hi_c = id(purple); }
+          else if (hi >= 42) { hi_c = id(red); }
+          else if (hi >= 33) { hi_c = id(orange); }
+          else if (hi >= 27) { hi_c = id(yellow); }
+          it.print(10, text_baseline_y, fl14, id(grey), TextAlign::BOTTOM_LEFT, "Heat index");
+          if (!isnan(hi)) {
+            char hi_txt[48];
+            snprintf(hi_txt, sizeof(hi_txt), "%.1f °C  %s", hi, id(heat_index_rating).state.c_str());
+            it.print(w - 10, text_baseline_y, fl14, hi_c, TextAlign::BOTTOM_RIGHT, hi_txt);
+          } else {
+            it.print(w - 10, text_baseline_y, fl14, id(grey), TextAlign::BOTTOM_RIGHT, "--");
+          }
+        } else {
+          // Mould risk in percent with its class.
+          float risk = id(mold_risk).state;
+          esphome::Color risk_c = id(white);
+          if (risk >= 80) { risk_c = id(red); }
+          else if (risk >= 70) { risk_c = id(orange); }
+          else if (risk >= 60) { risk_c = id(yellow); }
+          it.print(10, text_baseline_y, fl14, id(grey), TextAlign::BOTTOM_LEFT, "Mold risk");
+          if (!isnan(risk)) {
+            char risk_txt[48];
+            snprintf(risk_txt, sizeof(risk_txt), "%.0f %%  %s", risk, id(mold_risk_rating).state.c_str());
+            it.print(w - 10, text_baseline_y, fl14, risk_c, TextAlign::BOTTOM_RIGHT, risk_txt);
+          } else {
+            it.print(w - 10, text_baseline_y, fl14, id(grey), TextAlign::BOTTOM_RIGHT, "--");
+          }
         }
       } else if (current_main_display_mode == 1) {
           it.print(10, text_baseline_y, fl14, id(white), TextAlign::BOTTOM_LEFT, "VCPM");
@@ -2098,7 +2204,9 @@ sensor:
     name: "ZE08 CH2O"
     unit_of_measurement: ppb
     state_class: measurement
-    device_class: volatile_organic_compounds
+    # No device_class: HA accepts only mg/m³ and µg/m³ for "volatile_organic_compounds", and the whole
+    # chain here is calibrated in ppb (thresholds 80/120/200/400, the offset, the display colours), so
+    # converting to µg/m³ would move every value by the factor 1.228.
     id: ch2o_ze08
     icon: "mdi:gas-cylinder"
     filters: 
@@ -2185,6 +2293,99 @@ sensor:
       float abs_humidity = 216.7 * avp / (273.15 + t);
       return abs_humidity;
 
+  # Heat index per NWS: the formula works in Fahrenheit internally, the result goes back to
+  # Celsius. Source order matches Calculated Absolute Humidity.
+  - platform: template
+    name: "Heat Index"
+    id: heat_index
+    icon: "mdi:thermometer-alert"
+    unit_of_measurement: "°C"
+    state_class: measurement
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: |-
+      float t = NAN;
+      float rh = NAN;
+      if (!isnan(id(temp_bme680).state) && !isnan(id(hum_bme680).state)) {
+        t = id(temp_bme680).state;
+        rh = id(hum_bme680).state;
+      }
+      else if (!isnan(id(temp_sht41).state) && !isnan(id(hum_sht41).state)) {
+        t = id(temp_sht41).state;
+        rh = id(hum_sht41).state;
+      }
+      else {
+        float temps[2] = {id(temp_scd40).state, id(temp_aht21_ens).state};
+        float hums[2] = {id(hum_scd40).state, id(hum_aht21_ens).state};
+        for (int i = 0; i < 2; i++) {
+          if (!isnan(temps[i]) && !isnan(hums[i])) {
+            t = temps[i];
+            rh = hums[i];
+            break;
+          }
+        }
+      }
+      if (isnan(t) || isnan(rh) || rh < 0 || rh > 100)
+        return NAN;
+      float tf = t * 9.0f / 5.0f + 32.0f;
+      float hi = 0.5f * (tf + 61.0f + ((tf - 68.0f) * 1.2f) + (rh * 0.094f));
+      if (hi >= 80.0f) {
+        hi = -42.379f + 2.04901523f * tf + 10.14333127f * rh - 0.22475541f * tf * rh
+             - 0.00683783f * tf * tf - 0.05481717f * rh * rh
+             + 0.00122874f * tf * tf * rh + 0.00085282f * tf * rh * rh
+             - 0.00000199f * tf * tf * rh * rh;
+      }
+      return (hi - 32.0f) * 5.0f / 9.0f;
+
+  # Mould risk from the surface humidity: a normal exterior wall surface is about 2 K colder
+  # than the room air, so the surface humidity is computed for t - 2 K. Mould starts around
+  # 80 % surface humidity; 50..100 % surface humidity map onto 0..100 % risk.
+  - platform: template
+    name: "Mold Risk"
+    id: mold_risk
+    icon: "mdi:molecule"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float t = NAN;
+      float rh = NAN;
+      if (!isnan(id(temp_bme680).state) && !isnan(id(hum_bme680).state)) {
+        t = id(temp_bme680).state;
+        rh = id(hum_bme680).state;
+      }
+      else if (!isnan(id(temp_sht41).state) && !isnan(id(hum_sht41).state)) {
+        t = id(temp_sht41).state;
+        rh = id(hum_sht41).state;
+      }
+      else {
+        float temps[2] = {id(temp_scd40).state, id(temp_aht21_ens).state};
+        float hums[2] = {id(hum_scd40).state, id(hum_aht21_ens).state};
+        for (int i = 0; i < 2; i++) {
+          if (!isnan(temps[i]) && !isnan(hums[i])) {
+            t = temps[i];
+            rh = hums[i];
+            break;
+          }
+        }
+      }
+      if (isnan(t) || isnan(rh) || rh <= 0 || rh > 100 || t <= -40.0f || t >= 85.0f)
+        return NAN;
+      float a = 17.27f;
+      float b = 237.7f;
+      float alpha = ((a * t) / (b + t)) + log(rh / 100.0f);
+      float dew = (b * alpha) / (a - alpha);
+      // Mould grows at about 80 % surface humidity; a normal wall surface is roughly 2 K
+      // colder than the air, so 50..100 % surface humidity become 0..100 % risk.
+      if (t <= 0.0f) return 0.0f;  // no mould growth below freezing
+      const float surface_offset = 2.0f;
+      float ts = t - surface_offset;
+      float rh_surface = 100.0f * expf((a * dew) / (b + dew) - (a * ts) / (b + ts));
+      float risk = (rh_surface - 50.0f) * 2.0f;
+      if (risk < 0.0f) return 0.0f;
+      return risk > 100.0f ? 100.0f : risk;
+
   # Select best sensor
   - platform: template
     name: "Best Temperature"
@@ -2212,7 +2413,7 @@ sensor:
     id: qnh
     unit_of_measurement: "hPa"
     state_class: "measurement"
-    icon: "mdi:gauge"
+    icon: "mdi:mountain"
     update_interval: 60s
     lambda: |-
       float local_pressure = id(pres_bme680).state;
@@ -2290,28 +2491,58 @@ sensor:
       if (elapsed_min >= 720) return 0;
       return 720 - (int) elapsed_min;
       
-  # Debug Sensors
+  # --- Diagnostics -------------------------------------------------------------
+  # Identical entities, icons and order on every ESPHome device of this house.
   - platform: debug
+    # CPU
+    cpu_frequency:
+      name: "CPU Frequency"
+      id: cpu_frequency
+      icon: "mdi:cpu-32-bit"
+      disabled_by_default: True
+    # Heap / RAM / PSRAM
+    fragmentation:
+      name: "Heap Fragmentation"
+      id: fragmentation
+      icon: "mdi:puzzle"
+      disabled_by_default: false
     free:
       name: "Heap Free (Bytes)"
       id: heap_free
+      icon: "mdi:memory"
       disabled_by_default: True
     block:
       name: "Heap Max Block (Bytes)"
       id: heap_block
+      icon: "mdi:memory"
       disabled_by_default: True
     psram:
       name: "PSRAM Free (Bytes)"
       id: free_psram
+      icon: "mdi:memory"
       disabled_by_default: True
+    # Loop time
     loop_time:
       name: "Loop Time"
       id: loop_time
+      icon: "mdi:timer-outline"
       disabled_by_default: False
-    cpu_frequency:
-      name: "CPU Frequency"
-      id: cpu_frequency
-      disabled_by_default: True
+
+  - platform: template
+    name: "CPU Frequency MHz"
+    id: cpu_mhz
+    icon: "mdi:cpu-32-bit"
+    entity_category: diagnostic
+    unit_of_measurement: "MHz"
+    update_interval: 66s
+    lambda: |-
+      if (!id(cpu_frequency).has_state()) return {NAN};
+      float freq = id(cpu_frequency).state;
+      if (freq > 0) {
+        return {static_cast<float>(round(freq / 1000000 * 100) / 100)};
+      } else {
+        return {NAN};
+      }
 
   - platform: template
     name: "Heap Free (KB)"
@@ -2370,24 +2601,6 @@ sensor:
     entity_category: diagnostic
     icon: "mdi:wifi"
     update_interval: 60s
-
-  - platform: template
-    name: "CPU Frequency MHz"
-    icon: "mdi:cpu-32-bit"
-    entity_category: diagnostic
-    unit_of_measurement: "MHz"
-    lambda: |-
-      if (id(cpu_frequency).has_state()) {
-        float freq = id(cpu_frequency).state;
-        if (freq > 0) {
-          return {static_cast<float>(round(freq / 1000000 * 100) / 100)};
-        } else {
-          return {NAN};
-        }
-      } else {
-        return {NAN};
-      }
-    update_interval: 66s
 
   # I2C 1 Bus
   - platform: sht4x
@@ -2463,34 +2676,34 @@ sensor:
       humidity_source: hum_sht41
       temperature_source: temp_sht41
 
-  # Not populated in this box: there is no SGP41 at 0x59, so setup logs "Get serial number failed" and the
-  # component is marked FAILED on every boot; both entities stay unavailable. The block is kept for a later
-  # upgrade — comment it out if the chip won't be fitted.
-  - platform: sgp4x
-    i2c_id: i2c_1
-    #address: 0x59
-    voc_index:
-      name: "SGP41 VOC Index"
-      id: aqi_voc_sgp41
-      disabled_by_default: True
-      icon: "mdi:radiator"
-      device_class: aqi
-      state_class: measurement
-      unit_of_measurement: "index points"
-    nox_index:
-      name: "SGP41 NOx Index"
-      id: aqi_nox_sgp41
-      disabled_by_default: True
-      icon: "mdi:radiator"
-      device_class: aqi
-      state_class: measurement
-      unit_of_measurement: "index points"
-    # SHT41: the most accurate temperature/humidity sensor in the box.
-    compensation:
-      humidity_source: hum_sht41
-      temperature_source: temp_sht41
-    store_baseline: True
-    update_interval: 41s
+  # Not populated in this box: there is no SGP41 at 0x59, so setup logged "Get serial number failed" and the
+  # component was marked FAILED on every boot; both entities stayed unavailable. Commented out until a chip
+  # is fitted. The display reads via the local aqi_voc / aqi_nox variables (NAN = not fitted).
+  #-  platform: sgp4x
+  #  i2c_id: i2c_1
+  #  #address: 0x59
+  #  voc_index:
+  #    name: "SGP41 VOC Index"
+  #    id: aqi_voc_sgp41
+  #    disabled_by_default: True
+  #    icon: "mdi:radiator"
+  #    device_class: aqi
+  #    state_class: measurement
+  #    unit_of_measurement: "index points"
+  #  nox_index:
+  #    name: "SGP41 NOx Index"
+  #    id: aqi_nox_sgp41
+  #    disabled_by_default: True
+  #    icon: "mdi:radiator"
+  #    device_class: aqi
+  #    state_class: measurement
+  #    unit_of_measurement: "index points"
+  #  # SHT41: the most accurate temperature/humidity sensor in the box.
+  #  compensation:
+  #    humidity_source: hum_sht41
+  #    temperature_source: temp_sht41
+  #  store_baseline: True
+  #  update_interval: 41s
 
   - platform: ltr390
     id: uv_light_ltr390
@@ -2701,6 +2914,7 @@ switch:
 
   - platform: restart
     name: ${name} restart
+    icon: "mdi:restart"
     entity_category: diagnostic
 
 # Buttons
@@ -2708,10 +2922,12 @@ button:
   # Factory Reset
   - platform: factory_reset
     name: "Factory Reset"
+    icon: "mdi:backup-restore"
     entity_category: diagnostic
   # Save Mode
   - platform: safe_mode
     name: "Safe Mode"
+    icon: "mdi:lifebuoy"
     entity_category: diagnostic
   # SD card (sd_logger.h): unmount before pulling the card (wait for "Not mounted (safe to remove)"; the
   # sdlog task handles the request after a row in progress), mount after inserting it.
@@ -2871,7 +3087,7 @@ interval:
               "time,bme680_t,bme680_rh,bme680_p,bme680_gas,bme680_iaq,bme680_iaq_acc,bme680_iaq_static,"
               "bme680_co2eq,bme680_bvoc,scd40_co2,scd40_t,scd40_rh,sgp30_eco2,sgp30_tvoc,"
               "ens160_eco2,ens160_tvoc,ens160_aqi,ze08_ch2o,pm1,pm25,pm10,lux,uvi,"
-              "sht41_t,sht41_rh,aht21_t,aht21_rh,dew_bme680,dew_sht41,abs_hum";
+              "sht41_t,sht41_rh,aht21_t,aht21_rh,dew_bme680,dew_sht41,abs_hum,heat_index,mold_risk";
           char date[16];
           now.strftime(date, sizeof(date), "%Y%m%d");
           sdlog::Row row;
@@ -2907,6 +3123,8 @@ interval:
           row.num(id(dew_point_bme680).state, 2);
           row.num(id(dew_point_sensor).state, 2);
           row.num(id(calculated_absolute_humidity).state, 2);
+          row.num(id(heat_index).state, 1);
+          row.num(id(mold_risk).state, 0);
           sdlog::log_row(date, header, row);
 
   # SD card: retry mounting every 10 min while no card is mounted (card inserted later, or pulled
@@ -2915,6 +3133,31 @@ interval:
     then:
       - lambda: |-
           if (!sdlog::is_mounted()) sdlog::request_mount();
+
+  # Safety net against heap leaks: restart cleanly when the internal heap stays low for 5 min, before WiFi, the
+  # display and the SD card start failing for lack of internal RAM.
+  - interval: 30s
+    then:
+      - lambda: |-
+          static uint32_t low_since = 0;
+          const size_t free_bytes = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+          const size_t block_bytes = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+          if (free_bytes >= 20 * 1024 && block_bytes >= 8 * 1024) {
+            low_since = 0;
+            return;
+          }
+          const uint32_t now = millis();
+          if (low_since == 0) {
+            low_since = now == 0 ? 1 : now;
+            ESP_LOGW("heap_guard", "Internal heap low: %u B free, largest block %u B", (unsigned) free_bytes,
+                     (unsigned) block_bytes);
+            return;
+          }
+          if (now - low_since < 5UL * 60UL * 1000UL)
+            return;
+          ESP_LOGE("heap_guard", "Internal heap low for 5 min (%u B free, largest block %u B), restarting",
+                   (unsigned) free_bytes, (unsigned) block_bytes);
+          App.safe_reboot();
 
   - interval: 10s
     then:
@@ -3009,8 +3252,8 @@ script:
   # Air filter (a separate ESPHome node, set directly over its REST API by air_filter.h, no Home Assistant):
   # fan speed 0-6 from PM2.5 (PMS) and TVOC (ENS160), the higher of the two; see the "Filter Speed ..." numbers.
   # Runs every 30 s; while "Filter Auto" is on it sends when the speed changes and every 2 min, so the filter
-  # gets its speed back after a restart. Nothing is sent while both values are off or have no reading (the
-  # ENS160 warms up after a reboot).
+  # gets its speed back after a restart. After a failed request (filter switched off) it only retries every
+  # 10 min. Nothing is sent while both values are off or have no reading (the ENS160 warms up after a reboot).
   - id: filter_control
     mode: single
     then:
@@ -3024,7 +3267,13 @@ script:
           if (id(filter_target_speed).state != speed) id(filter_target_speed).publish_state(speed);
           if (!id(filter_auto).state) return;
           uint32_t now = millis();
-          if (speed == id(filter_sent_speed) && now - id(filter_last_send) < 120000) return;
+          uint32_t since = now - id(filter_last_send);
+          // Back off while the filter doesn't answer; turning Filter Auto on (sent speed -1) still sends at once.
+          if (airfilter::state == airfilter::FAILED && id(filter_sent_speed) >= 0) {
+            if (since < 600000) return;
+          } else if (speed == id(filter_sent_speed) && since < 120000) {
+            return;
+          }
           const char *reason = id(filter_speed_tvoc) > id(filter_speed_pm) ? "TVOC" : "PM2.5";
           if (!airfilter::start(id(filter_host).state, "${filter_fan_path}", speed, reason, "${filter_user}",
                                 "${filter_password}")) {

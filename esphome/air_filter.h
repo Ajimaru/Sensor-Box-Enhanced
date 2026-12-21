@@ -167,13 +167,16 @@ inline std::string send_job(const Job &job) {
 }
 
 inline void send_task(void *arg) {
-  Job *job = static_cast<Job *>(arg);
-  std::string err = send_job(*job);
-  ESP_LOGI(TAG, "%s (speed %d by %s to %s)", err.empty() ? "Sent" : err.c_str(), job->speed, job->reason,
-           job->host.c_str());
-  result = err.empty() ? "OK (speed " + std::to_string(job->speed) + ", " + job->reason + ")" : err;
-  delete job;
-  state = err.empty() ? DONE : FAILED;
+  // vTaskDelete() never returns: the block ends first, so the destructors of its locals free their memory.
+  {
+    Job *job = static_cast<Job *>(arg);
+    std::string err = send_job(*job);
+    ESP_LOGI(TAG, "%s (speed %d by %s to %s)", err.empty() ? "Sent" : err.c_str(), job->speed, job->reason,
+             job->host.c_str());
+    result = err.empty() ? "OK (speed " + std::to_string(job->speed) + ", " + job->reason + ")" : err;
+    delete job;
+    state = err.empty() ? DONE : FAILED;
+  }
   vTaskDelete(nullptr);
 }
 

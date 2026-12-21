@@ -258,17 +258,20 @@ inline std::string send_job(const Job &job) {
 }
 
 inline void send_task(void *arg) {
-  Job *job = static_cast<Job *>(arg);
-  std::string err = send_job(*job);
-  ESP_LOGI(TAG, "%s (%u bytes to %s:%u)", err.empty() ? "Sent" : err.c_str(), (unsigned) job->buf.len,
-           job->host.c_str(), job->port);
-  heap_caps_free(job->buf.data);
-  delete job;
-  if (err.empty()) {
-    state = DONE;
-  } else {
-    last_error = err;
-    state = FAILED;
+  // vTaskDelete() never returns: the block ends first, so the destructors of its locals free their memory.
+  {
+    Job *job = static_cast<Job *>(arg);
+    std::string err = send_job(*job);
+    ESP_LOGI(TAG, "%s (%u bytes to %s:%u)", err.empty() ? "Sent" : err.c_str(), (unsigned) job->buf.len,
+             job->host.c_str(), job->port);
+    heap_caps_free(job->buf.data);
+    delete job;
+    if (err.empty()) {
+      state = DONE;
+    } else {
+      last_error = err;
+      state = FAILED;
+    }
   }
   vTaskDelete(nullptr);
 }
